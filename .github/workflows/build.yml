@@ -1,0 +1,95 @@
+name: build-ioswine-android
+# Builds everything that does NOT contain Apple code. Apple's shared cache, sysroot and
+# tls_sites.bin are produced from the user's own IPSW and are never built or stored in CI.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+env:
+  NDK_VERSION: 28.2.13676358
+  ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/28.2.13676358
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+  HOST_CLANG: /usr/bin/clang
+  HOST_CC: /usr/bin/clang
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm cmake ninja-build meson pkgconf flex bison \
+            glslang-tools python3-mako python3-yaml python3-ply python3-numpy xz-utils xxd curl
+      - name: Android SDK/NDK
+        run: |
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;$NDK_VERSION" "platforms;android-34" "build-tools;34.0.0"
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: aarch64-linux-android }
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ hashFiles('gpu/metal-helper/Cargo.lock') }}
+
+      - name: Core (loader + libsystem_kernel)
+        run: |
+          make -j"$(nproc)" loader lsk
+          bash tools/check_lsk.sh
+      - name: Host tests
+        run: make -j2 host-tests
+        continue-on-error: true      # some tests want the Apple cache; do not block the build on them
+
+      - name: Guest plug-ins and Android helpers
+        run: |
+          make -j"$(nproc)" metal-plugin gles-plugin clipboard-runtime audio-helper vdec-helper trust-broker
+          make -j"$(nproc)" -f guest/webkit/webkit.mk webkit-helper build/guest/webkit/webkit_bridge.dylib
+          bash gpu/gles-helper/build.sh --android
+      - name: Metal helper (metal2vulkan)
+        run: |
+          git clone --depth 1 https://github.com/UniXNU/metal2vulkan.git build/m2v-src
+          git -C build/m2v-src fetch --depth 1 origin edfe6cad9d113f7647eafa46d13cfaf6fac94cd1 || true
+          git -C build/m2v-src checkout edfe6cad9d113f7647eafa46d13cfaf6fac94cd1 || true
+          git clone --depth 1 https://github.com/darlinghq/mslc.git build/mslc
+          export MSLC_SRC="$PWD/build/mslc"
+          bash gpu/metal-helper/build.sh --android
+
+      - name: Turnip for Adreno 830 (Snapdragon 8 Elite)
+        run: bash gpu/m2v-probe/build-turnip-a8xx.sh
+      - name: Turnip for Adreno 7xx (reference, upstream script)
+        run: |
+          python3 -m venv --system-site-packages build/080-turnip/venv
+          build/080-turnip/venv/bin/pip install meson==1.12.1 Mako==1.3.10 MarkupSafe==3.0.4 PyYAML==6.0.3 packaging==26.4 ply==3.11
+          PATH="$PWD/build/080-turnip/venv/bin:$PATH" bash gpu/m2v-probe/build-turnip.sh
+        continue-on-error: true
+
+      - name: Signing key
+        env: { KS_B64: '${{ secrets.SURFACE_KEYSTORE_B64 }}' }
+        run: |
+          mkdir -p build/surface
+          if [ -n "$KS_B64" ]; then echo "$KS_B64" | base64 -d > build/surface/debug.keystore
+          else keytool -genkeypair -keystore build/surface/debug.keystore -storepass android -keypass android \
+                 -alias ioswine-debug -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=ioswine ci"; fi
+      - name: Surface APK
+        run: SURFACE_KEYSTORE="$PWD/build/surface/debug.keystore" make -j2 surface-apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ioswine-android
+          if-no-files-found: warn
+          path: |
+            build/ioswine-loader
+            build/libsystem_kernel.dylib
+            build/metal-helper-android
+            build/gles-helper/gles-helper-android
+            build/080-turnip/turnip-a8xx.so
+            build/080-turnip/turnip-a8xx.commit
+            build/080-turnip/turnip-ad07xx-080.so
+            build/surface/**/*.apk
+            build/**/ioswine-surface*.apk
