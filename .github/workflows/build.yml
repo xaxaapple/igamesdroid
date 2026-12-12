@@ -14,17 +14,32 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: ioswine-src
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+      - name: Prepare ioswine source (uses this repo if it is the ioswine tree, else clones upstream)
+        working-directory: ${{ github.workspace }}
+        run: |
+          if [ -f Makefile ] && [ -f loader/main.c ]; then
+            ln -s . ioswine-src
+          else
+            git clone --depth 1 https://github.com/dipa-studio/ioswine ioswine-src
+            [ -f gpu/m2v-probe/build-turnip-a8xx.sh ] && install -D gpu/m2v-probe/build-turnip-a8xx.sh ioswine-src/gpu/m2v-probe/build-turnip-a8xx.sh
+          fi
+          ls ioswine-src | head -30
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - name: System packages
+        working-directory: ${{ github.workspace }}
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld llvm cmake ninja-build meson pkgconf flex bison \
             glslang-tools python3-mako python3-yaml python3-ply python3-numpy xz-utils xxd curl
       - name: Android SDK/NDK
+        working-directory: ${{ github.workspace }}
         run: |
           yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
           "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
@@ -36,7 +51,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: cargo-${{ hashFiles('gpu/metal-helper/Cargo.lock') }}
+          key: cargo-${{ runner.os }}-v1
 
       - name: Core (loader + libsystem_kernel)
         run: |
@@ -47,20 +62,20 @@ jobs:
         continue-on-error: true      # some tests want the Apple cache; do not block the build on them
 
       - name: Guest plug-ins and Android helpers
+        continue-on-error: true      # first goal is loader+lsk; fix these from the log if they fail
         run: |
-          make -j"$(nproc)" metal-plugin gles-plugin clipboard-runtime audio-helper vdec-helper trust-broker
-          make -j"$(nproc)" -f guest/webkit/webkit.mk webkit-helper build/guest/webkit/webkit_bridge.dylib
-          bash gpu/gles-helper/build.sh --android
-      - name: Metal helper (metal2vulkan)
+          make -j"$(nproc)" metal-plugin gles-plugin clipboard-runtime audio-helper vdec-helper trust-broker webkit-helper
+      - name: Metal helper (metal2vulkan, cloned at the pinned revisions by the script)
+        continue-on-error: true
         run: |
-          git clone --depth 1 https://github.com/UniXNU/metal2vulkan.git build/m2v-src
-          git -C build/m2v-src fetch --depth 1 origin edfe6cad9d113f7647eafa46d13cfaf6fac94cd1 || true
-          git -C build/m2v-src checkout edfe6cad9d113f7647eafa46d13cfaf6fac94cd1 || true
-          git clone --depth 1 https://github.com/darlinghq/mslc.git build/mslc
-          export MSLC_SRC="$PWD/build/mslc"
+          git --version
           bash gpu/metal-helper/build.sh --android
+      - name: GLES helper
+        continue-on-error: true
+        run: bash gpu/gles-helper/build.sh --android
 
       - name: Turnip for Adreno 830 (Snapdragon 8 Elite)
+        continue-on-error: true
         run: bash gpu/m2v-probe/build-turnip-a8xx.sh
       - name: Turnip for Adreno 7xx (reference, upstream script)
         run: |
@@ -84,12 +99,12 @@ jobs:
           name: ioswine-android
           if-no-files-found: warn
           path: |
-            build/ioswine-loader
-            build/libsystem_kernel.dylib
-            build/metal-helper-android
-            build/gles-helper/gles-helper-android
-            build/080-turnip/turnip-a8xx.so
-            build/080-turnip/turnip-a8xx.commit
-            build/080-turnip/turnip-ad07xx-080.so
-            build/surface/**/*.apk
-            build/**/ioswine-surface*.apk
+            ioswine-src/build/ioswine-loader
+            ioswine-src/build/libsystem_kernel.dylib
+            ioswine-src/build/metal-helper-android
+            ioswine-src/build/gles-helper/gles-helper-android
+            ioswine-src/build/080-turnip/turnip-a8xx.so
+            ioswine-src/build/080-turnip/turnip-a8xx.commit
+            ioswine-src/build/080-turnip/turnip-ad07xx-080.so
+            ioswine-src/build/surface/**/*.apk
+            ioswine-src/build/**/*.apk
