@@ -80,61 +80,7 @@ jobs:
         continue-on-error: true
         run: bash gpu/gles-helper/build.sh --android
 
-      - name: Turnip for Adreno 830 (Snapdragon 8 Elite)
-        continue-on-error: true
-        run: |
-          mkdir -p gpu/m2v-probe
-          # script is embedded here, so no extra file is needed in the repository
-          cat > gpu/m2v-probe/build-turnip-a8xx.sh <<'A8XX_EOF'
-          #!/usr/bin/env bash
-          # Turnip (Mesa Vulkan) for Adreno 8xx (830 = Snapdragon 8 Elite), KGSL, private HAL.
-          # Same Meson options as build-turnip.sh, but source = whitebelyash/mesa-unified, branch turnip/gen8
-          # (the community A8xx stack; experimental). Override with MESA_REF / MESA_REPO.
-          # UNTESTED on a device: verify with `vulkaninfo` / the m2v probe before trusting it.
-          set -euo pipefail
-          out=$(cd "$(dirname "$0")/../.." && pwd)/build/080-turnip
-          ndk=${ANDROID_NDK_HOME:?set ANDROID_NDK_HOME}
-          toolchain=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin
-          repo=${MESA_REPO:-https://github.com/whitebelyash/mesa-unified}
-          ref=${MESA_REF:-turnip/gen8}
-          mkdir -p "$out"
-          scratch=$(mktemp -d "$out/mesa-a8xx.XXXXXX")
-          trap 'rm -rf -- "$scratch"' EXIT
-          cd "$scratch"
-          git clone --depth 1 --branch "$ref" "$repo" mesa
-          git -C mesa rev-parse HEAD | tee "$out/turnip-a8xx.commit"
-          cat > android.ini <<INI
-          [constants]
-          toolchain = '$toolchain'
-          [binaries]
-          c = toolchain / 'aarch64-linux-android29-clang'
-          cpp = toolchain / 'aarch64-linux-android29-clang++'
-          ar = toolchain / 'llvm-ar'
-          strip = toolchain / 'llvm-strip'
-          pkg-config = 'pkgconf'
-          [built-in options]
-          cpp_args = ['-fno-exceptions', '-fno-rtti']
-          cpp_link_args = ['-static-libstdc++']
-          [host_machine]
-          system = 'android'
-          cpu_family = 'aarch64'
-          cpu = 'armv8'
-          endian = 'little'
-          [properties]
-          needs_exe_wrapper = true
-          pkg_config_libdir = '/nonexistent'
-          INI
-          meson setup out mesa --cross-file android.ini --wrap-mode=nofallback --buildtype=release \
-              -Doptimization=3 -Dplatforms=android -Dplatform-sdk-version=29 -Dandroid-stub=true \
-              -Dandroid-libbacktrace=disabled -Degl=disabled -Dgallium-drivers= -Dvulkan-drivers=freedreno \
-              -Dfreedreno-kmds=kgsl -Dllvm=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dzstd=disabled
-          ninja -C out -j "${JOBS:-$(nproc)}" src/freedreno/vulkan/{libvulkan_freedreno.so,freedreno_icd.armv8.json}
-          meson install -C out --no-rebuild --tags runtime --strip --destdir "$scratch/stage"
-          mv "$scratch/stage/usr/local/lib/libvulkan_freedreno.so" "$out/turnip-a8xx.so"
-          sha256sum "$out/turnip-a8xx.so"
-          A8XX_EOF
-          bash gpu/m2v-probe/build-turnip-a8xx.sh
-      - name: Turnip for Adreno 7xx (reference, upstream script)
+      - name: Turnip (Mesa 26.3.1; its device table already has Adreno 810/829/830/840)
         run: |
           python3 -m venv --system-site-packages build/080-turnip/venv
           build/080-turnip/venv/bin/pip install meson==1.12.1 Mako==1.3.10 MarkupSafe==3.0.4 PyYAML==6.0.3 packaging==26.4 ply==3.11
@@ -151,6 +97,460 @@ jobs:
       - name: Surface APK
         run: SURFACE_KEYSTORE="$PWD/build/surface/debug.keystore" make -j2 surface-apk
 
+      - name: Companion APK (asset import from GitHub + no-root diagnostics)
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -e
+          sudo apt-get install -y zip >/dev/null
+          mkdir -p companion/src/org/ioswine/companion
+          cat > companion/AndroidManifest.xml <<'COMP_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="org.ioswine.companion"
+              android:versionCode="1"
+              android:versionName="0.1">
+              <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="iOSwine Companion"
+                  android:extractNativeLibs="true"
+                  android:allowBackup="false"
+                  android:usesCleartextTraffic="false">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          COMP_EOF
+          cat > companion/src/org/ioswine/companion/MainActivity.java <<'COMP_EOF'
+          package org.ioswine.companion;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.StatFs;
+          import android.system.Os;
+          import android.system.OsConstants;
+          import android.text.InputType;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.io.BufferedInputStream;
+          import java.io.BufferedReader;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.FileReader;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.io.SequenceInputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.security.MessageDigest;
+          import java.util.ArrayList;
+          import java.util.Arrays;
+          import java.util.Collections;
+          import java.util.HashMap;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.TreeMap;
+          import java.util.Vector;
+          import java.util.concurrent.TimeUnit;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+          import java.util.zip.GZIPInputStream;
+
+          /** Imports the Apple-derived assets from your PRIVATE GitHub draft release and runs no-root diagnostics. */
+          public class MainActivity extends Activity {
+              private EditText repo, tag, token;
+              private TextView logView;
+              private ScrollView scroll;
+              private final Handler ui = new Handler(Looper.getMainLooper());
+              private volatile boolean busy;
+              private SharedPreferences prefs;
+              private File logFile;
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  prefs = getSharedPreferences("c", MODE_PRIVATE);
+                  logFile = new File(getFilesDir(), "companion.log");
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(24, 48, 24, 24);
+                  repo = field(root, "GitHub repo (owner/name)", prefs.getString("repo", ""), false);
+                  tag = field(root, "Draft release tag", prefs.getString("tag", "apple-assets-23G90"), false);
+                  token = field(root, "GitHub token (fine-grained, Contents: read)", prefs.getString("token", ""), true);
+                  LinearLayout row = new LinearLayout(this);
+                  row.setOrientation(LinearLayout.HORIZONTAL);
+                  row.addView(button("Import", new Runnable() { public void run() { startImport(); } }));
+                  row.addView(button("Diagnostics", new Runnable() { public void run() { startDiag(); } }));
+                  row.addView(button("Share log", new Runnable() { public void run() { shareLog(); } }));
+                  root.addView(row);
+                  logView = new TextView(this);
+                  logView.setTextIsSelectable(true);
+                  logView.setTextSize(11f);
+                  logView.setTypeface(android.graphics.Typeface.MONOSPACE);
+                  scroll = new ScrollView(this);
+                  scroll.addView(logView);
+                  root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+                  setContentView(root);
+                  log("Ready. Files go to " + new File(getFilesDir(), "ioswine"));
+              }
+
+              private EditText field(LinearLayout p, String hint, String v, boolean secret) {
+                  EditText e = new EditText(this);
+                  e.setHint(hint);
+                  e.setText(v);
+                  e.setSingleLine(true);
+                  if (secret) e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                  p.addView(e, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  return e;
+              }
+
+              private Button button(String t, final Runnable r) {
+                  Button b = new Button(this);
+                  b.setText(t);
+                  b.setOnClickListener(new android.view.View.OnClickListener() { public void onClick(android.view.View v) { r.run(); } });
+                  return b;
+              }
+
+              private void log(final String s) {
+                  try {
+                      FileOutputStream o = new FileOutputStream(logFile, true);
+                      o.write((s + "\n").getBytes("UTF-8"));
+                      o.close();
+                  } catch (IOException ignored) { }
+                  ui.post(new Runnable() { public void run() {
+                      logView.append(s + "\n");
+                      scroll.post(new Runnable() { public void run() { scroll.fullScroll(ScrollView.FOCUS_DOWN); } });
+                  } });
+              }
+
+              private void shareLog() {
+                  Intent i = new Intent(Intent.ACTION_SEND);
+                  i.setType("text/plain");
+                  i.putExtra(Intent.EXTRA_TEXT, logView.getText().toString());
+                  startActivity(Intent.createChooser(i, "Share log"));
+              }
+
+              // ---------------------------------------------------------------- import
+              private void startImport() {
+                  if (busy) return;
+                  final String r = repo.getText().toString().trim(), t = tag.getText().toString().trim(), k = token.getText().toString().trim();
+                  if (!r.matches("[\\w.-]+/[\\w.-]+") || t.isEmpty() || k.isEmpty()) { log("Fill repo (owner/name), tag and token."); return; }
+                  prefs.edit().putString("repo", r).putString("tag", t).putString("token", k).apply();
+                  busy = true;
+                  new Thread(new Runnable() { public void run() {
+                      try { doImport(r, t, k); log("IMPORT DONE"); }
+                      catch (Throwable e) { log("IMPORT FAILED: " + e); }
+                      finally { busy = false; }
+                  } }).start();
+              }
+
+              private void doImport(String repoS, String tagS, String tok) throws Exception {
+                  File base = new File(getFilesDir(), "ioswine");
+                  File dl = new File(base, "dl");
+                  dl.mkdirs();
+                  long free = new StatFs(getFilesDir().getPath()).getAvailableBytes();
+                  log("Free space: " + (free >> 20) + " MiB (need ~45 GiB peak)");
+                  JSONArray rels = new JSONArray(httpString("https://api.github.com/repos/" + repoS + "/releases?per_page=50", tok));
+                  JSONObject rel = null;
+                  for (int i = 0; i < rels.length(); i++) {
+                      if (tagS.equals(rels.getJSONObject(i).optString("tag_name"))) { rel = rels.getJSONObject(i); break; }
+                  }
+                  if (rel == null) throw new IOException("no release with tag '" + tagS + "' (draft releases are visible only to tokens with push access: use Contents: Read and write on this repo)");
+                  JSONArray assets = rel.getJSONArray("assets");
+                  log("Release has " + assets.length() + " assets");
+                  for (int i = 0; i < assets.length(); i++) {
+                      JSONObject a = assets.getJSONObject(i);
+                      String name = a.getString("name");
+                      long size = a.getLong("size");
+                      File f = new File(dl, name);
+                      if (f.exists() && f.length() == size) { log("have " + name); continue; }
+                      log("download " + name + " (" + (size >> 20) + " MiB)");
+                      download("https://api.github.com/repos/" + repoS + "/releases/assets/" + a.getLong("id"), tok, f);
+                  }
+                  verify(dl);
+                  Map<String, List<File>> groups = new TreeMap<String, List<File>>();
+                  Pattern part = Pattern.compile("^(.*\\.tar\\.gz)(?:\\.part\\d+)?$");
+                  File[] all = dl.listFiles();
+                  Arrays.sort(all);
+                  for (File f : all) {
+                      Matcher m = part.matcher(f.getName());
+                      if (!m.matches()) continue;
+                      if (!groups.containsKey(m.group(1))) groups.put(m.group(1), new ArrayList<File>());
+                      groups.get(m.group(1)).add(f);
+                  }
+                  for (Map.Entry<String, List<File>> e : groups.entrySet()) {
+                      String dest = e.getKey().split("-")[0];
+                      log("extract " + e.getKey() + " -> " + dest + " (" + e.getValue().size() + " part(s))");
+                      extract(e.getValue(), new File(base, dest));
+                      for (File f : e.getValue()) f.delete();
+                  }
+                  File tls = new File(dl, "tls_sites.bin");
+                  if (tls.exists()) {
+                      File d = new File(base, "dsc");
+                      d.mkdirs();
+                      copy(tls, new File(d, "tls_sites.bin"));
+                      log("tls_sites.bin placed");
+                  }
+                  try { copyAsset("libsystem_kernel.dylib", new File(base, "libsystem_kernel.dylib")); } catch (IOException e) { log("asset: " + e); }
+                  log("Layout: " + base + "/{sysroot,dsc,trust}");
+              }
+
+              private void verify(File dl) throws Exception {
+                  File sums = new File(dl, "SHA256SUMS");
+                  if (!sums.exists()) { log("no SHA256SUMS, skipping verification"); return; }
+                  BufferedReader r = new BufferedReader(new FileReader(sums));
+                  String line;
+                  while ((line = r.readLine()) != null) {
+                      String[] p = line.trim().split("\\s+");
+                      if (p.length < 2) continue;
+                      File f = new File(dl, p[1].replace("*", ""));
+                      if (!f.exists()) continue;
+                      String h = sha256(f);
+                      if (!h.equalsIgnoreCase(p[0])) { r.close(); throw new IOException("checksum mismatch: " + f.getName()); }
+                      log("ok " + f.getName());
+                  }
+                  r.close();
+              }
+
+              private static String sha256(File f) throws Exception {
+                  MessageDigest md = MessageDigest.getInstance("SHA-256");
+                  InputStream in = new FileInputStream(f);
+                  byte[] b = new byte[1 << 20];
+                  int n;
+                  while ((n = in.read(b)) > 0) md.update(b, 0, n);
+                  in.close();
+                  StringBuilder s = new StringBuilder();
+                  for (byte x : md.digest()) s.append(String.format("%02x", x));
+                  return s.toString();
+              }
+
+              private void extract(List<File> parts, File dest) throws Exception {
+                  dest.mkdirs();
+                  Collections.sort(parts);
+                  Vector<InputStream> v = new Vector<InputStream>();
+                  for (File p : parts) v.add(new BufferedInputStream(new FileInputStream(p), 1 << 20));
+                  InputStream in = new GZIPInputStream(new SequenceInputStream(v.elements()), 1 << 20);
+                  final Process pr = new ProcessBuilder("/system/bin/tar", "-xf", "-", "-C", dest.getPath()).redirectErrorStream(true).start();
+                  Thread drain = new Thread(new Runnable() { public void run() {
+                      try {
+                          BufferedReader br = new BufferedReader(new InputStreamReader(pr.getInputStream()));
+                          String l; int n = 0;
+                          while ((l = br.readLine()) != null && n++ < 50) log("tar: " + l);
+                          while (br.readLine() != null) { }
+                      } catch (IOException ignored) { }
+                  } });
+                  drain.start();
+                  OutputStream os = pr.getOutputStream();
+                  byte[] buf = new byte[1 << 20];
+                  int n;
+                  long tot = 0, next = 512L << 20;
+                  while ((n = in.read(buf)) > 0) {
+                      os.write(buf, 0, n);
+                      tot += n;
+                      if (tot >= next) { log("  " + (tot >> 20) + " MiB unpacked"); next += 512L << 20; }
+                  }
+                  os.close();
+                  in.close();
+                  int rc = pr.waitFor();
+                  if (rc != 0) throw new IOException("tar exit " + rc);
+              }
+
+              // ---------------------------------------------------------------- http
+              private String httpString(String url, String tok) throws IOException {
+                  HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                  c.setRequestProperty("Authorization", "Bearer " + tok);
+                  c.setRequestProperty("Accept", "application/vnd.github+json");
+                  c.setRequestProperty("User-Agent", "ioswine-companion");
+                  int code = c.getResponseCode();
+                  if (code != 200) throw new IOException("HTTP " + code + " from GitHub API (check token scope and repo name)");
+                  InputStream in = c.getInputStream();
+                  java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                  byte[] b = new byte[8192];
+                  int n;
+                  while ((n = in.read(b)) > 0) bo.write(b, 0, n);
+                  in.close();
+                  return bo.toString("UTF-8");
+              }
+
+              private void download(String url, String tok, File out) throws IOException {
+                  String u = url;
+                  boolean auth = true;
+                  for (int hop = 0; hop < 6; hop++) {
+                      HttpURLConnection c = (HttpURLConnection) new URL(u).openConnection();
+                      c.setInstanceFollowRedirects(false);
+                      c.setConnectTimeout(30000);
+                      c.setReadTimeout(60000);
+                      if (auth) c.setRequestProperty("Authorization", "Bearer " + tok);
+                      c.setRequestProperty("Accept", "application/octet-stream");
+                      c.setRequestProperty("User-Agent", "ioswine-companion");
+                      int code = c.getResponseCode();
+                      if (code >= 300 && code < 400) { u = c.getHeaderField("Location"); auth = false; c.disconnect(); continue; }
+                      if (code != 200) throw new IOException("HTTP " + code + " downloading " + out.getName());
+                      File tmp = new File(out.getPath() + ".tmp");
+                      InputStream in = c.getInputStream();
+                      OutputStream os = new FileOutputStream(tmp);
+                      byte[] b = new byte[1 << 20];
+                      int n;
+                      while ((n = in.read(b)) > 0) os.write(b, 0, n);
+                      os.close();
+                      in.close();
+                      if (!tmp.renameTo(out)) throw new IOException("rename failed " + out);
+                      return;
+                  }
+                  throw new IOException("too many redirects");
+              }
+
+              private static void copy(File a, File b) throws IOException {
+                  InputStream in = new FileInputStream(a);
+                  OutputStream os = new FileOutputStream(b);
+                  byte[] buf = new byte[1 << 20];
+                  int n;
+                  while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                  os.close();
+                  in.close();
+              }
+
+              private void copyAsset(String name, File to) throws IOException {
+                  InputStream in = getAssets().open(name);
+                  OutputStream os = new FileOutputStream(to);
+                  byte[] buf = new byte[1 << 16];
+                  int n;
+                  while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                  os.close();
+                  in.close();
+              }
+
+              // ---------------------------------------------------------- diagnostics
+              private void startDiag() {
+                  if (busy) return;
+                  busy = true;
+                  new Thread(new Runnable() { public void run() {
+                      try { diag(); } catch (Throwable e) { log("DIAG FAILED: " + e); } finally { busy = false; }
+                  } }).start();
+              }
+
+              private String readLineMatching(String path, String prefix) {
+                  try {
+                      BufferedReader r = new BufferedReader(new FileReader(path));
+                      String l;
+                      while ((l = r.readLine()) != null) if (l.startsWith(prefix)) { r.close(); return l; }
+                      r.close();
+                  } catch (IOException ignored) { }
+                  return "(n/a)";
+              }
+
+              private String run(long timeoutSec, String... cmd) {
+                  try {
+                      Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+                      p.getOutputStream().close();
+                      BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
+                      StringBuilder sb = new StringBuilder();
+                      char[] cb = new char[1024];
+                      long end = System.currentTimeMillis() + timeoutSec * 1000;
+                      while (System.currentTimeMillis() < end && sb.length() < 2048) {
+                          if (r.ready()) { int n = r.read(cb); if (n < 0) break; sb.append(cb, 0, n); }
+                          else {
+                              try { p.exitValue(); if (!r.ready()) break; } catch (IllegalThreadStateException e) { Thread.sleep(50); }
+                          }
+                      }
+                      boolean done = p.waitFor(1, TimeUnit.SECONDS);
+                      if (!done) p.destroyForcibly();
+                      return "exit=" + (done ? p.exitValue() : -1) + " out=" + sb.toString().trim();
+                  } catch (Throwable e) { return "FAILED: " + e; }
+              }
+
+              private void diag() throws Exception {
+                  log("=== diagnostics ===");
+                  log("device: " + Build.MANUFACTURER + " " + Build.MODEL + " SoC=" + Build.SOC_MODEL + " Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")");
+                  log("kernel: " + System.getProperty("os.version"));
+                  log("pagesize: " + Os.sysconf(OsConstants._SC_PAGESIZE));
+                  String feat = readLineMatching("/proc/cpuinfo", "Features");
+                  log("PAC: paca=" + feat.contains(" paca") + " pacg=" + feat.contains(" pacg") + " BTI=" + feat.contains(" bti"));
+                  log("selinux context: " + readLineMatching("/proc/self/attr/current", ""));
+                  log(readLineMatching("/proc/self/status", "Seccomp:"));
+                  log(readLineMatching("/proc/self/status", "NoNewPrivs:"));
+                  try { new FileInputStream("/dev/kgsl-3d0").close(); log("/dev/kgsl-3d0: open OK"); }
+                  catch (Throwable e) { log("/dev/kgsl-3d0: " + e); }
+                  File nd = new File(getApplicationInfo().nativeLibraryDir);
+                  log("nativeLibraryDir: " + nd);
+                  File[] fs = nd.listFiles();
+                  if (fs != null) for (File f : fs) log("  " + f.getName() + " " + f.length() + "B exec=" + f.canExecute());
+                  File loader = new File(nd, "libioswine-loader.so");
+                  if (loader.exists()) log("run loader (no args): " + run(10, loader.getPath()));
+                  else log("loader not bundled");
+                  for (String h : new String[]{"libioswine-metal-helper.so", "libioswine-gles-helper.so"}) {
+                      File f = new File(nd, h);
+                      if (f.exists()) log("run " + h + ": " + run(10, f.getPath()));
+                  }
+                  File tu = new File(nd, "libioswine-turnip.so");
+                  if (tu.exists()) {
+                      try { System.load(tu.getPath()); log("turnip: System.load OK"); }
+                      catch (Throwable e) { log("turnip: " + e); }
+                  }
+                  File base = new File(getFilesDir(), "ioswine");
+                  for (String d : new String[]{"sysroot", "dsc", "trust"}) {
+                      File f = new File(base, d);
+                      log("data " + d + ": " + (f.exists() ? "present" : "missing"));
+                  }
+                  log("free: " + (new StatFs(getFilesDir().getPath()).getAvailableBytes() >> 20) + " MiB");
+                  log("=== end ===");
+              }
+          }
+          COMP_EOF
+          cat > companion/build.sh <<'COMP_EOF'
+          #!/usr/bin/env bash
+          # Builds ioswine-companion.apk with aapt2/javac/d8 (no Gradle).
+          # usage: companion/build.sh <ioswine-src/build dir>
+          set -euo pipefail
+          HERE=$(cd "$(dirname "$0")" && pwd)
+          B=$(cd "$1" && pwd)
+          SDK=${ANDROID_SDK_ROOT:?}
+          BT=$SDK/build-tools/34.0.0
+          JAR=$SDK/platforms/android-34/android.jar
+          OUT=$HERE/out
+          rm -rf "$OUT"; mkdir -p "$OUT/classes" "$OUT/pkg/lib/arm64-v8a" "$OUT/pkg/assets"
+          "$BT/aapt2" link -o "$OUT/base.apk" --manifest "$HERE/AndroidManifest.xml" -I "$JAR" --min-sdk-version 29 --target-sdk-version 34
+          javac --release 8 -Xlint:-options -classpath "$JAR" -d "$OUT/classes" "$HERE"/src/org/ioswine/companion/*.java
+          "$BT/d8" --min-api 29 --lib "$JAR" --output "$OUT/pkg" $(find "$OUT/classes" -name '*.class')
+          put() { [ -f "$1" ] && cp "$1" "$OUT/pkg/lib/arm64-v8a/$2" || echo "skip (missing): $1"; }
+          put "$B/ioswine-loader"                    libioswine-loader.so
+          put "$B/metal-helper-android"              libioswine-metal-helper.so
+          put "$B/gles-helper/gles-helper-android"   libioswine-gles-helper.so
+          put "$B/080-turnip/turnip-ad07xx-080.so"   libioswine-turnip.so
+          [ -f "$B/libsystem_kernel.dylib" ] && cp "$B/libsystem_kernel.dylib" "$OUT/pkg/assets/"
+          cp "$OUT/base.apk" "$OUT/work.apk"
+          (cd "$OUT/pkg" && zip -q -r "$OUT/work.apk" .)
+          "$BT/zipalign" -f -p 4 "$OUT/work.apk" "$OUT/aligned.apk"
+          KS=$OUT/debug.keystore
+          [ -n "${COMPANION_KEYSTORE:-}" ] && [ -f "$COMPANION_KEYSTORE" ] && cp "$COMPANION_KEYSTORE" "$KS" || \
+            keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias ioswine -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=ioswine companion"
+          "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$OUT/ioswine-companion.apk" "$OUT/aligned.apk"
+          "$BT/apksigner" verify "$OUT/ioswine-companion.apk"
+          unzip -l "$OUT/ioswine-companion.apk" | tail -15
+          COMP_EOF
+          chmod +x companion/build.sh
+          companion/build.sh ioswine-src/build
+
       - uses: actions/upload-artifact@v4
         with:
           name: ioswine-android
@@ -160,8 +560,7 @@ jobs:
             ioswine-src/build/libsystem_kernel.dylib
             ioswine-src/build/metal-helper-android
             ioswine-src/build/gles-helper/gles-helper-android
-            ioswine-src/build/080-turnip/turnip-a8xx.so
-            ioswine-src/build/080-turnip/turnip-a8xx.commit
             ioswine-src/build/080-turnip/turnip-ad07xx-080.so
             ioswine-src/build/surface/**/*.apk
             ioswine-src/build/**/*.apk
+            companion/out/ioswine-companion.apk
